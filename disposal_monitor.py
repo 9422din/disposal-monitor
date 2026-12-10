@@ -12,7 +12,11 @@
 6. 有訊號就透過 Telegram 推播到手機；同一檔同一種訊號每天只推一次。
 
 金鑰與推播設定一律從環境變數讀取（GitHub Actions 用 Secrets），不要寫進程式碼：
-  FUGLE_API_KEY_A、FUGLE_API_KEY_B、TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID
+  FUGLE_API_KEY_A、TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID
+
+依富果使用規範，每人限用一個帳號、不得借用他人帳號規避免費額度，
+所以本程式只用一把金鑰。20 檔 × 每 30 秒 = 每分鐘 40 次，在免費額度內。
+公開 repo 的 Actions log 任何人都看得到，QUIET_PUBLIC_LOG=True 時不在 log 印出行情資料。
 
 訊號：布林位階（上軌 +10、中軌 0、下軌 -10）由上往下跌破 POSITION_ALERT 時警示。
 位階用日線布林通道計算：前 19 日收盤價＋盤中最新成交價。
@@ -35,7 +39,6 @@ import requests
 # ======================== 使用者設定 ========================
 
 API_KEY_A = os.getenv("FUGLE_API_KEY_A", "")
-API_KEY_B = os.getenv("FUGLE_API_KEY_B", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
@@ -58,6 +61,7 @@ MARKET_CLOSE = dtime(13, 35)
 BB_PERIOD = 20           # 布林通道天數（日線）
 BB_K = 2.0               # 標準差倍數
 POSITION_ALERT = 5.0     # 位階由上往下跌到此值或以下即警示
+QUIET_PUBLIC_LOG = True     # 公開 repo 請保持 True：log 不印價格、成交值、位階等行情資料
 PUSH_DAILY_SUMMARY = False  # True：盤前排行榜與收盤訊息也推播；False：只推警示與錯誤
 REARM_GAP = 1.0          # 警示後須回到 POSITION_ALERT + REARM_GAP 以上才會再次警示
 
@@ -85,9 +89,11 @@ def today_tw():
     return now_tw().date()
 
 
-def notify(text, push=True):
-    """印出並推播到 Telegram；push=False 時只印在 log。推播失敗不會中斷程式。"""
-    print(f"[{now_tw():%H:%M:%S}] {text}")
+def notify(text, push=True, data=False):
+    """推播到 Telegram 並寫 log；push=False 只寫 log。
+    data=True 表示內容含行情資料，QUIET_PUBLIC_LOG 時 log 只記一行摘要。"""
+    shown = "（含行情資料，log 省略）" if data and QUIET_PUBLIC_LOG else text
+    print(f"[{now_tw():%H:%M:%S}] {shown}")
     if not push or not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         return
     try:
@@ -267,21 +273,28 @@ class ApiKey:
     def mark_dead(self, reason):
         if not self.dead:
             self.dead = True
-            notify(f"⚠️ 帳號 {self.label} 停用：{reason}。負責的股票改由另一帳號接手。")
+            notify(f"⚠️ 帳號 {self.label} 停用：{reason}。若無其他帳號，今日監控將中止。")
 
 
 def pick_key(stock, keys):
     """優先用指定帳號；不能用時改用另一個帳號（故障轉移）。"""
     primary = keys[stock["assigned"]]
-    backup = keys[1 - stock["assigned"]]
     if primary.usable():
         return primary
-    if not primary.dead:          # 只是 429 冷卻中，這一輪先跳過，避免擠爆備援
+    if not primary.dead:          # 只是 429 冷卻中，這一輪先跳過
         return None
-    return backup if backup.usable() else None
+    for k in keys:
+        if k is not primary and k.usable():
+            return k
+    return None
 
 
 # ======================== 盤前排行 ========================
+
+def pick_alive(keys, i):
+    alive = [k for k in keys if not k.dead] or keys
+    return alive[i % len(alive)]
+
 
 def fetch_average_turnover(stock, api):
     """處置開始日前 20 個交易日平均成交金額（萬元）。"""
@@ -307,11 +320,12 @@ def build_ranking(stocks, keys):
     print("\n取得處置前歷史成交金額……")
     ok, failed = [], []
     for i, stock in enumerate(stocks):
-        api = keys[i % 2] if not keys[i % 2].dead else keys[1 - i % 2]
+        api = pick_alive(keys, i)
         try:
             stock["avg_turnover_wan"] = round(fetch_average_turnover(stock, api), 1)
             ok.append(stock)
-            print(f"  {stock['code']} {stock['name']}：{stock['avg_turnover_wan']:,.1f} 萬元")
+            if not QUIET_PUBLIC_LOG:
+                print(f"  {stock['code']} {stock['name']}：{stock['avg_turnover_wan']:,.1f} 萬元")
         except Exception as exc:
             stock["avg_turnover_wan"] = None
             stock["error"] = str(exc)
@@ -324,7 +338,7 @@ def build_ranking(stocks, keys):
     for rank, s in enumerate(ranked, 1):
         s["rank"] = rank
         if rank <= MAX_MONITORED:
-            s["assigned"] = 0 if rank % 2 == 1 else 1   # 奇數→A、偶數→B
+            s["assigned"] = (rank - 1) % len(keys)
             s["assigned_api"] = keys[s["assigned"]].label
         else:
             s["assigned_api"] = "未監控"
@@ -366,12 +380,13 @@ def prepare_positions(monitored, keys, today):
     """盤前為每檔準備收盤價，並算出昨日收盤位階作為起始狀態。"""
     print("\n取得布林通道所需收盤價……")
     for i, s in enumerate(monitored):
-        api = keys[i % 2] if not keys[i % 2].dead else keys[1 - i % 2]
+        api = pick_alive(keys, i)
         try:
             closes = fetch_recent_closes(s, api, today)
             s["prior_closes"] = closes[:BB_PERIOD - 1]
             s["yesterday_position"] = bollinger_position(closes[0], closes[1:])
-            print(f"  {s['code']} {s['name']}：昨日位階 {s['yesterday_position']:+.1f}")
+            if not QUIET_PUBLIC_LOG:
+                print(f"  {s['code']} {s['name']}：昨日位階 {s['yesterday_position']:+.1f}")
         except Exception as exc:
             s["prior_closes"] = None
             s["yesterday_position"] = None
@@ -443,7 +458,7 @@ def poll_one(stock, api, st):
     st["last_updated"] = updated
     text = check_signals(stock, q, st)
     if text:
-        notify(text)
+        notify(text, data=True)
     if st.get("position") is not None:
         st["last_position"] = st["position"]
 
@@ -472,7 +487,7 @@ def monitor(stocks, keys):
     i = 0
     while now_tw().time() < MARKET_CLOSE:
         if all(k.dead for k in keys):
-            notify("❌ 兩個帳號都已停用，今日監控中止。")
+            notify("❌ API 帳號已停用，今日監控中止。")
             return
         stock = stocks[i % len(stocks)]
         i += 1
@@ -494,10 +509,10 @@ def main():
     if today.weekday() >= 5:
         print("今天是週末，不執行。")
         return
-    if not (API_KEY_A and API_KEY_B):
-        raise RuntimeError("請設定環境變數 FUGLE_API_KEY_A 與 FUGLE_API_KEY_B。")
+    if not API_KEY_A:
+        raise RuntimeError("請設定環境變數 FUGLE_API_KEY_A。")
 
-    keys = [ApiKey("A", API_KEY_A), ApiKey("B", API_KEY_B)]
+    keys = [ApiKey("A", API_KEY_A)]
     stocks = fetch_disposal_list(today)
     if not stocks:
         notify(f"{today} 官方來源沒有處置期間中的股票（或今日休市），不監控。", push=PUSH_DAILY_SUMMARY)
@@ -516,7 +531,7 @@ def main():
         y = s.get("yesterday_position")
         pos = f"昨位階 {y:+.1f}" if y is not None else "位階無資料"
         lines.append(f"{s['rank']}. {s['code']} {s['name']}｜{avg}｜{pos}｜{s['assigned_api']}")
-    notify("\n".join(lines), push=PUSH_DAILY_SUMMARY)
+    notify("\n".join(lines), push=PUSH_DAILY_SUMMARY, data=True)
 
     if now_tw().time() >= MARKET_CLOSE:
         print("已過收盤時間，今日不進行盤中監控。")
