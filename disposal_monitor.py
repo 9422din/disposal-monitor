@@ -62,7 +62,8 @@ BB_PERIOD = 20           # 布林通道天數（日線）
 BB_K = 2.0               # 標準差倍數
 POSITION_ALERT = 5.0     # 位階由上往下跌到此值或以下即警示
 QUIET_PUBLIC_LOG = True     # 公開 repo 請保持 True：log 不印價格、成交值、位階等行情資料
-PUSH_DAILY_SUMMARY = False  # True：盤前排行榜與收盤訊息也推播；False：只推警示與錯誤
+PUSH_MORNING_LIST = True    # 盤前推播今日處置名單（確認程式有在跑）
+PUSH_DAILY_SUMMARY = False  # 收盤「監控結束」訊息是否推播
 REARM_GAP = 1.0          # 警示後須回到 POSITION_ALERT + REARM_GAP 以上才會再次警示
 
 TZ = ZoneInfo("Asia/Taipei")
@@ -515,7 +516,7 @@ def main():
     keys = [ApiKey("A", API_KEY_A)]
     stocks = fetch_disposal_list(today)
     if not stocks:
-        notify(f"{today} 官方來源沒有處置期間中的股票（或今日休市），不監控。", push=PUSH_DAILY_SUMMARY)
+        notify(f"{today} 官方來源沒有處置期間中的股票（或今日休市），不監控。", push=PUSH_MORNING_LIST)
         return
 
     ranked, monitored = build_ranking(stocks, keys)
@@ -531,7 +532,7 @@ def main():
         y = s.get("yesterday_position")
         pos = f"昨位階 {y:+.1f}" if y is not None else "位階無資料"
         lines.append(f"{s['rank']}. {s['code']} {s['name']}｜{avg}｜{pos}｜{s['assigned_api']}")
-    notify("\n".join(lines), push=PUSH_DAILY_SUMMARY, data=True)
+    notify("\n".join(lines), push=PUSH_MORNING_LIST, data=True)
 
     if now_tw().time() >= MARKET_CLOSE:
         print("已過收盤時間，今日不進行盤中監控。")
