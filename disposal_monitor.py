@@ -58,6 +58,7 @@ MARKET_CLOSE = dtime(13, 35)
 BB_PERIOD = 20           # 布林通道天數（日線）
 BB_K = 2.0               # 標準差倍數
 POSITION_ALERT = 5.0     # 位階由上往下跌到此值或以下即警示
+PUSH_DAILY_SUMMARY = False  # True：盤前排行榜與收盤訊息也推播；False：只推警示與錯誤
 REARM_GAP = 1.0          # 警示後須回到 POSITION_ALERT + REARM_GAP 以上才會再次警示
 
 TZ = ZoneInfo("Asia/Taipei")
@@ -84,10 +85,10 @@ def today_tw():
     return now_tw().date()
 
 
-def notify(text):
-    """印出並推播到 Telegram；推播失敗不會中斷程式。"""
+def notify(text, push=True):
+    """印出並推播到 Telegram；push=False 時只印在 log。推播失敗不會中斷程式。"""
     print(f"[{now_tw():%H:%M:%S}] {text}")
-    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+    if not push or not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         return
     try:
         requests.post(
@@ -499,7 +500,7 @@ def main():
     keys = [ApiKey("A", API_KEY_A), ApiKey("B", API_KEY_B)]
     stocks = fetch_disposal_list(today)
     if not stocks:
-        notify(f"{today} 官方來源沒有處置期間中的股票（或今日休市），不監控。")
+        notify(f"{today} 官方來源沒有處置期間中的股票（或今日休市），不監控。", push=PUSH_DAILY_SUMMARY)
         return
 
     ranked, monitored = build_ranking(stocks, keys)
@@ -515,14 +516,14 @@ def main():
         y = s.get("yesterday_position")
         pos = f"昨位階 {y:+.1f}" if y is not None else "位階無資料"
         lines.append(f"{s['rank']}. {s['code']} {s['name']}｜{avg}｜{pos}｜{s['assigned_api']}")
-    notify("\n".join(lines))
+    notify("\n".join(lines), push=PUSH_DAILY_SUMMARY)
 
     if now_tw().time() >= MARKET_CLOSE:
         print("已過收盤時間，今日不進行盤中監控。")
         return
     wait_until(MARKET_OPEN)
     monitor(monitored, keys)
-    notify(f"✅ {today} 盤中監控結束。")
+    notify(f"✅ {today} 盤中監控結束。", push=PUSH_DAILY_SUMMARY)
 
 
 if __name__ == "__main__":
