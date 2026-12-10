@@ -53,6 +53,8 @@ AVERAGE_TRADING_DAYS = 20
 CALENDAR_LOOKBACK_DAYS = 60
 HISTORICAL_INTERVAL_SECONDS = 0.6   # 兩帳號交替，每帳號約 1.2 秒一次
 REQUEST_TIMEOUT_SECONDS = 15
+LIST_FETCH_TIMEOUT_SECONDS = 30   # 交易所網站較慢，名單抓取給較長逾時
+LIST_FETCH_ATTEMPTS = 5           # 失敗重試次數（間隔 15、30、45、60 秒）
 
 MARKET_OPEN = dtime(9, 0)
 MARKET_CLOSE = dtime(13, 35)
@@ -197,23 +199,43 @@ def flatten_disposal_payload(payload, market):
     return records
 
 
+def fetch_market_list(market, url):
+    """抓單一市場名單；逾時或連線錯誤會重試，間隔逐次拉長。"""
+    last_exc = None
+    for attempt in range(1, LIST_FETCH_ATTEMPTS + 1):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=LIST_FETCH_TIMEOUT_SECONDS)
+            r.raise_for_status()
+            rows = flatten_disposal_payload(r.json(), market)
+            if not rows:
+                # 格式無法辨識不是網路問題，重試也沒用
+                raise ValueError(f"{market}名單回應成功，但無法辨識資料欄位。")
+            print(f"✓ {market}處置股公告：{len(rows)} 筆（第 {attempt} 次嘗試）")
+            return rows
+        except ValueError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            print(f"  {market}名單第 {attempt} 次失敗：{exc}")
+            if attempt < LIST_FETCH_ATTEMPTS:
+                time.sleep(15 * attempt)
+    raise RuntimeError(f"{market}名單重試 {LIST_FETCH_ATTEMPTS} 次仍失敗：{last_exc}")
+
+
 def fetch_disposal_list(today):
     all_rows, errors = [], []
     for market, url in (("上市", TWSE_DISPOSAL_URL), ("上櫃", TPEX_DISPOSAL_URL)):
         try:
-            r = requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT_SECONDS)
-            r.raise_for_status()
-            rows = flatten_disposal_payload(r.json(), market)
-            if not rows:
-                errors.append(f"{market}名單回應成功，但無法辨識資料欄位。")
-            else:
-                all_rows.extend(rows)
-                print(f"✓ {market}處置股公告：{len(rows)} 筆")
+            all_rows.extend(fetch_market_list(market, url))
         except Exception as exc:
-            errors.append(f"{market}名單取得失敗：{exc}")
-    if errors:
-        raise RuntimeError("處置股名單未能完整取得，為避免漏股，程式停止。\n"
+            errors.append(str(exc))
+    if len(errors) == 2:
+        raise RuntimeError("上市、上櫃處置股名單都取得失敗，今日無法監控。\n"
                            + "\n".join(" - " + e for e in errors))
+    if errors:
+        # 只缺一邊時照常監控取得的那一邊，並明確警告，避免誤以為完整
+        notify("⚠️ 處置股名單不完整，今日只監控取得的市場：\n"
+               + "\n".join(" - " + e for e in errors))
 
     # 只保留今天仍在處置期間、且為四碼普通股者；同代碼保留開始日最晚的一筆
     by_code = {}
