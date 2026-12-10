@@ -118,6 +118,15 @@ def roc_to_iso(value):
         return ""
 
 
+def clean_name(raw):
+    """移除官方資料夾帶的連結：HTML 標籤、[名稱](網址)、(../../路徑.html?...)。"""
+    s = str(raw or "")
+    s = re.sub(r"<[^>]+>", "", s)
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"\([^)]*(?:/|\.html|\?)[^)]*\)", "", s)
+    return s.replace("[", "").replace("]", "").strip()
+
+
 def first_value(row, candidates):
     normalized = {re.sub(r"[\s_\-]", "", str(k)).lower(): v for k, v in row.items()}
     for c in candidates:
@@ -148,7 +157,7 @@ def flatten_disposal_payload(payload, market):
             if len(dates) >= 2:
                 start, end = dates[0], dates[1]
         records.append({
-            "market": market, "code": code, "name": str(name).strip(),
+            "market": market, "code": code, "name": clean_name(name),
             "start": roc_to_iso(start), "end": roc_to_iso(end),
             "reason": str(reason).strip(),
         })
