@@ -1,0 +1,25 @@
+# 放在 repo 的 .github/workflows/volume-monitor.yml
+name: volume-monitor
+
+on:
+  schedule:
+    # 00:30 UTC = 台北 08:30（週一到週五）。排程可能延遲，程式會自己等到 08:45 才連線。
+    - cron: "30 0 * * 1-5"
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python volume_monitor.py
+        env:
+          FUGLE_API_KEY: ${{ secrets.FUGLE_API_KEY_A }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SYMBOLS: ${{ secrets.SYMBOLS }}
