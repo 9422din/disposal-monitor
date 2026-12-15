@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Fugle 處置股量價監控器 v1.1
+Fugle 處置股量價監控器 v1.2
 
-策略（與 v1 相同）：
+策略：
 1. 追蹤每檔股票當日最高成交價。
-2. 最新成交價相對當日最高價回檔 >= 3.5%，啟動爆量監控。
-3. 以「前 10 根有成交的 1 分 K」平均量作基準。
-4. 已完成的 1 分 K 成交量 >= 基準 1.5 倍，發送一次 Telegram 通知。
+2. 最新成交價相對當日最高價回檔 >= 3.5%，啟動監控。
+3. 啟動後，某根 1 分 K 結算時，必須「同時」滿足：
+   a. 盤中新低：這根的最低價 < 今天先前所有 1 分 K 的最低價；
+   b. 相對爆量：這根的量 >= 前 10 根有成交 1 分 K 均量的 2.0 倍；
+   c. 量能排名：這根的量在今日所有有成交的 1 分 K（含自己）中位於前 12%
+      （名額 = floor(12% × 根數)，至少 1 名；根數不足 10 根不判斷）。
+   滿足後發送一次 Telegram 通知（每檔每天一次）。
 
-v1.1 修正：
-- 重連改為逐次拉長間隔（5→10→20…最長 300 秒）；驗證失敗、訂閱數超限等
-  錯誤視為致命，直接停止並通知，不再每 5 秒重打（符合富果「合理使用」）。
-- 新增計時器：分鐘一過就結算 1 分 K，不必等下一筆成交；訊號不再延遲 2 分鐘以上。
-  收盤前最後一根 K 也會結算。
-- 13:35 主動關閉連線（原本不會關）。
-- 啟動／重連後用 REST quote 補回當日最高價，避免中途啟動造成高點偏低。
-- 斷線超過一段時間後重連，會丟棄可能不完整的當前 K 棒。
-- 已結算分鐘的遲到成交不會再重建 K 棒。
-- 公開 log 模式（GitHub Actions 預設開啟）：log 不印價格與成交量。
-- Telegram 在背景執行緒發送，不卡住成交處理；log 不洩漏含 token 的網址。
-- 股票清單可用環境變數 SYMBOLS（逗號分隔）覆寫 config.json。
+v1.2 變更：
+- 新增「盤中新低」與「量能前 12%」條件，爆量倍數 1.5 → 2.0。
+- 連線後用 REST 回補今天已完成的 1 分 K（/intraday/candles），
+  中途啟動或重連也能從開盤算起。
+- 回補 K 棒與即時成交的量單位可能不同（股／張）：程式會拿第一根完整收到的
+  即時 K 棒對照 REST 同一分鐘，自動推算並換算；校正完成前不發訊號。
+  比例不是 1 或 1000 時會推播警告並停用依賴回補資料的判斷。
+
+v1.1 變更：重連退避與致命錯誤處理、計時器結算 K 棒、13:35 主動關閉連線、
+公開 log 不印行情、Telegram 背景發送、SYMBOLS 環境變數。
 
 使用限制：免費方案 WebSocket 為 5 個訂閱、1 條連線。
 同一把金鑰請只在「一個地方」執行（電腦、雲端擇一），否則會超過連線數上限。
@@ -31,12 +33,12 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import math
 import os
 import signal
 import sys
 import threading
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, date, time as dtime, timedelta
 from pathlib import Path
@@ -77,7 +79,10 @@ STARTUP_NOTIFY = env_flag("STARTUP_NOTIFY", True)            # 每天訂閱成�
 
 # 可由環境變數覆寫
 DRAWDOWN_TRIGGER = float(os.getenv("DRAWDOWN_TRIGGER", "0.035"))
-VOLUME_MULTIPLIER = float(os.getenv("VOLUME_MULTIPLIER", "1.5"))
+VOLUME_MULTIPLIER = float(os.getenv("VOLUME_MULTIPLIER", "2.0"))
+RANK_TOP_PCT = float(os.getenv("RANK_TOP_PCT", "0.12"))     # 量能須在今日有成交 1 分 K 的前 12%
+MIN_BARS_FOR_RANK = int(os.getenv("MIN_BARS_FOR_RANK", "10"))  # 累積不足就不判斷
+REQUIRE_NEW_LOW = env_flag("REQUIRE_NEW_LOW", True)         # 該根必須創盤中新低
 BASELINE_BARS = int(os.getenv("BASELINE_BARS", "10"))
 
 MARKET_START = dtime(9, 0)
@@ -188,6 +193,8 @@ class MinuteBar:
     close: float
     volume: float = 0.0
     trades: int = 0
+    backfilled: bool = False   # 由 REST 回補（非即時成交組成）
+    scaled: bool = True        # 量是否已換算成即時成交的單位
 
     def update(self, price: float, size: float) -> None:
         self.high = max(self.high, price)
@@ -208,7 +215,8 @@ class SymbolState:
     trigger_price: Optional[float] = None
     current_bar: Optional[MinuteBar] = None
     last_finalized: Optional[datetime] = None
-    recent_bars: deque = field(default_factory=lambda: deque(maxlen=BASELINE_BARS))
+    bars: list = field(default_factory=list)   # 今日所有「有成交」且已結算的 1 分 K（由舊到新）
+    units_ok: bool = True                      # 回補 K 棒的量單位是否已確認
     lock: Lock = field(default_factory=Lock)
 
 
@@ -225,6 +233,10 @@ class VolumeMonitor:
         self.error_count = 0
         self.disconnected_at: Optional[float] = None
         self.startup_notified_day: Optional[date] = None
+        self.unit_ratio: Optional[float] = None      # 回補 K 棒量 ÷ 即時成交量（1 或 1000）
+        self.connected_minute: Optional[datetime] = None
+        self.calibrating = False
+        self.calibration_warned = False
 
     # ---------- 每日重置 ----------
     def reset_if_new_day(self, state: SymbolState, event_dt: datetime) -> None:
@@ -238,33 +250,144 @@ class VolumeMonitor:
             state.trigger_price = None
             state.current_bar = None
             state.last_finalized = None
-            state.recent_bars.clear()
+            state.bars.clear()
+            state.units_ok = True
 
-    # ---------- 補回當日最高價 ----------
-    def bootstrap_day_high(self) -> None:
-        """連線後用 REST quote 補回當日最高價，避免中途啟動造成高點偏低。"""
-        if taipei_now().time() < MARKET_START:
+    # ---------- 回補今日 K 棒 ----------
+    def fetch_candles(self, symbol: str) -> list[dict[str, Any]]:
+        """取得今日 1 分 K（REST）。回傳由舊到新的 dict 清單。"""
+        r = requests.get(
+            f"{REST_URL}/intraday/candles/{symbol}",
+            params={"timeframe": "1"},
+            headers={"X-API-KEY": self.api_key},
+            timeout=10,
+        )
+        if r.status_code == 429:
+            raise RuntimeError("429")
+        r.raise_for_status()
+        out = []
+        for c in r.json().get("data", []):
+            try:
+                minute = datetime.fromisoformat(str(c["date"]).replace("Z", "+00:00")).astimezone(TZ)
+                out.append({
+                    "minute": minute.replace(second=0, microsecond=0),
+                    "open": float(c["open"]), "high": float(c["high"]),
+                    "low": float(c["low"]), "close": float(c["close"]),
+                    "volume": float(c.get("volume") or 0),
+                })
+            except (KeyError, TypeError, ValueError):
+                continue
+        out.sort(key=lambda x: x["minute"])
+        return out
+
+    def fallback_day_high(self, symbol: str, state: SymbolState) -> None:
+        try:
+            r = requests.get(
+                f"{REST_URL}/intraday/quote/{symbol}",
+                headers={"X-API-KEY": self.api_key}, timeout=10,
+            )
+            r.raise_for_status()
+            high = r.json().get("highPrice")
+            if high:
+                with state.lock:
+                    state.day_high = max(state.day_high, float(high))
+        except Exception as exc:
+            logger.warning("%s 補回當日最高價失敗：%s", symbol, type(exc).__name__)
+
+    def backfill_today(self) -> None:
+        """連線後回補今天已完成的 1 分 K，讓「盤中新低」與「量能排名」從開盤算起。"""
+        now = taipei_now()
+        if now.time() < MARKET_START:
             return
+        cutoff = now.replace(second=0, microsecond=0)   # 目前這分鐘尚未結束，不回補
         for symbol, state in self.states.items():
             try:
-                r = requests.get(
-                    f"{REST_URL}/intraday/quote/{symbol}",
-                    headers={"X-API-KEY": self.api_key},
-                    timeout=10,
-                )
-                if r.status_code == 429:
-                    logger.warning("%s 補高點遇到 429，略過", symbol)
-                    continue
-                r.raise_for_status()
-                high = r.json().get("highPrice")
-                if high:
-                    with state.lock:
-                        self.reset_if_new_day(state, taipei_now())
-                        state.day_high = max(state.day_high, float(high))
-                else:
-                    logger.warning("%s quote 沒有 highPrice 欄位，請檢查回應格式", symbol)
+                candles = self.fetch_candles(symbol)
             except Exception as exc:
-                logger.warning("%s 補回當日最高價失敗：%s", symbol, type(exc).__name__)
+                logger.warning("%s 回補今日 K 棒失敗：%s", symbol, type(exc).__name__)
+                self.fallback_day_high(symbol, state)
+                continue
+            traded = [c for c in candles
+                      if c["volume"] > 0 and c["minute"] < cutoff
+                      and c["minute"].time() >= MARKET_START]
+            with state.lock:
+                self.reset_if_new_day(state, now)
+                if candles:
+                    state.day_high = max(state.day_high, max(c["high"] for c in candles))
+                has_live = any(not b.backfilled for b in state.bars)
+                if self.unit_ratio is None and has_live:
+                    continue   # 單位尚未校正，保留已有的即時 K 棒，避免混用單位
+                if not traded:
+                    continue
+                ratio = self.unit_ratio
+                state.bars = [
+                    MinuteBar(c["minute"], c["open"], c["high"], c["low"], c["close"],
+                              c["volume"] / ratio if ratio else c["volume"], 0,
+                              backfilled=True, scaled=ratio is not None)
+                    for c in traded
+                ]
+                state.last_finalized = cutoff - timedelta(minutes=1)
+                state.units_ok = ratio is not None
+            data_log(logging.INFO, f"{symbol} 已回補今日 K 棒",
+                     f"{symbol} 已回補今日 {len(traded)} 根有成交的 1 分 K")
+            time.sleep(0.3)
+
+    # ---------- 量單位校正 ----------
+    @staticmethod
+    def snap_ratio(ratio: float) -> Optional[float]:
+        for target in (1.0, 1000.0, 0.001):
+            if abs(ratio / target - 1) <= 0.05:
+                return target
+        return None
+
+    def maybe_calibrate(self, state: SymbolState, bar: MinuteBar) -> None:
+        """用「完整收到的即時 K 棒」對照 REST 同一分鐘 K 線，推算兩邊的量單位比例。"""
+        if self.unit_ratio is not None or self.calibrating or self.calibration_warned:
+            return
+        if self.connected_minute is None or bar.minute <= self.connected_minute or bar.volume <= 0:
+            return
+        self.calibrating = True
+        threading.Thread(
+            target=self._calibrate, args=(state.symbol, bar.minute, bar.volume), daemon=True
+        ).start()
+
+    def _calibrate(self, symbol: str, minute: datetime, live_volume: float) -> None:
+        try:
+            match = None
+            for _ in range(3):
+                time.sleep(10)
+                try:
+                    candles = self.fetch_candles(symbol)
+                except Exception:
+                    continue
+                match = next((c for c in candles if c["minute"] == minute and c["volume"] > 0), None)
+                if match:
+                    break
+            if not match:
+                return
+            raw_ratio = match["volume"] / live_volume
+            ratio = self.snap_ratio(raw_ratio)
+            if ratio is None:
+                self.calibration_warned = True
+                logger.warning("量單位比例 %.4f 不在預期值（1 或 1000）", raw_ratio)
+                send_telegram_async(
+                    f"⚠️ 量價監控：回補 K 棒與即時成交的量對不上（比例 {raw_ratio:.4f}），"
+                    f"今天依賴回補資料的判斷已停用，請檢查。"
+                )
+                return
+            self.unit_ratio = ratio
+            for st in self.states.values():
+                with st.lock:
+                    for b in st.bars:
+                        if b.backfilled and not b.scaled:
+                            b.volume /= ratio
+                            b.scaled = True
+                    st.units_ok = True
+            logger.info("量單位校正完成：回補 K 棒 ÷ 即時成交 = %g", ratio)
+        except Exception:
+            logger.exception("量單位校正例外")
+        finally:
+            self.calibrating = False
 
     # ---------- 資料儲存 ----------
     def save_tick(self, state: SymbolState, dt: datetime, price: float, size: float) -> None:
@@ -303,47 +426,60 @@ class VolumeMonitor:
             },
         )
 
-        # 先拿這根與「之前」的 10 根比較，檢查完才把這根放進基準
-        if state.armed and not state.notified and len(state.recent_bars) >= BASELINE_BARS:
-            baseline = sum(b.volume for b in state.recent_bars) / BASELINE_BARS
-            ratio = (bar.volume / baseline) if baseline > 0 else 0.0
-            if baseline > 0 and ratio >= VOLUME_MULTIPLIER:
-                state.notified = True
-                event_time = bar.minute + timedelta(minutes=1)
-                drawdown = (
-                    (state.day_high - bar.close) / state.day_high * 100
-                    if state.day_high else 0
-                )
-                message = (
-                    f"📣 處置股量價監控：爆量候選訊號\n"
-                    f"股票：{state.symbol}\n"
-                    f"時間：{event_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-                    f"1分K收盤：{bar.close:.2f}\n"
-                    f"當日最高：{state.day_high:.2f}\n"
-                    f"距高點回檔：{drawdown:.2f}%\n"
-                    f"本分鐘量：{bar.volume:.0f}\n"
-                    f"前{BASELINE_BARS}根有成交1分K均量：{baseline:.1f}\n"
-                    f"成交量倍率：{ratio:.2f}倍\n"
-                    f"注意：這是爆量觀察訊號，不代表已確認止跌。"
-                )
-                data_log(logging.WARNING,
-                         f"{state.symbol} 爆量訊號已推播（內容含行情，log 省略）",
-                         message.replace("\n", " | "))
-                send_telegram_async(message)
+        # 先拿這根與「之前」的 K 棒比較，檢查完才把這根放進今日清單
+        if (state.armed and not state.notified and state.units_ok
+                and len(state.bars) >= max(BASELINE_BARS, MIN_BARS_FOR_RANK - 1)):
+            self.check_signal(state, bar)
 
-                with (LOG_DIR / f"signals_{day_string()}.jsonl").open("a", encoding="utf-8") as f:
-                    f.write(json.dumps({
-                        "time": event_time.isoformat(), "symbol": state.symbol,
-                        "bar": {"open": bar.open, "high": bar.high, "low": bar.low,
-                                "close": bar.close, "volume": bar.volume,
-                                "trades": bar.trades},
-                        "day_high": state.day_high, "drawdown_pct": drawdown,
-                        "baseline_volume": baseline, "volume_ratio": ratio,
-                        "trigger_time": state.trigger_time.isoformat() if state.trigger_time else None,
-                        "trigger_price": state.trigger_price,
-                    }, ensure_ascii=False) + "\n")
+        state.bars.append(bar)
+        self.maybe_calibrate(state, bar)
 
-        state.recent_bars.append(bar)
+    def check_signal(self, state: SymbolState, bar: MinuteBar) -> None:
+        prior = state.bars
+        baseline = sum(b.volume for b in prior[-BASELINE_BARS:]) / BASELINE_BARS
+        ratio = (bar.volume / baseline) if baseline > 0 else 0.0
+        prev_low = min(b.low for b in prior)
+        n = len(prior) + 1                                   # 含這根自己
+        rank = sum(1 for b in prior if b.volume > bar.volume) + 1
+        cutoff_rank = max(1, math.floor(RANK_TOP_PCT * n))
+
+        cond_low = (bar.low < prev_low) if REQUIRE_NEW_LOW else True
+        cond_ratio = baseline > 0 and ratio >= VOLUME_MULTIPLIER
+        cond_rank = n >= MIN_BARS_FOR_RANK and rank <= cutoff_rank
+        if not (cond_low and cond_ratio and cond_rank):
+            return
+
+        state.notified = True
+        event_time = bar.minute + timedelta(minutes=1)
+        drawdown = ((state.day_high - bar.close) / state.day_high * 100) if state.day_high else 0
+        message = (
+            f"📣 處置股量價監控：新低爆量訊號\n"
+            f"股票：{state.symbol}\n"
+            f"時間：{event_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"1分K收盤：{bar.close:.2f}（最低 {bar.low:.2f}，前低 {prev_low:.2f}）\n"
+            f"當日最高：{state.day_high:.2f}\n"
+            f"距高點回檔：{drawdown:.2f}%\n"
+            f"本分鐘量：{bar.volume:g}\n"
+            f"前{BASELINE_BARS}根有成交1分K均量：{baseline:.1f}（{ratio:.2f}倍）\n"
+            f"今日量能排名：第 {rank} / {n} 根（前 {rank / n * 100:.1f}%）\n"
+            f"注意：這是觀察訊號，不代表已確認止跌。"
+        )
+        data_log(logging.WARNING,
+                 f"{state.symbol} 新低爆量訊號已推播（內容含行情，log 省略）",
+                 message.replace("\n", " | "))
+        send_telegram_async(message)
+
+        with (LOG_DIR / f"signals_{day_string()}.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "time": event_time.isoformat(), "symbol": state.symbol,
+                "bar": {"open": bar.open, "high": bar.high, "low": bar.low,
+                        "close": bar.close, "volume": bar.volume, "trades": bar.trades},
+                "prev_low": prev_low, "day_high": state.day_high,
+                "drawdown_pct": drawdown, "baseline_volume": baseline,
+                "volume_ratio": ratio, "rank": rank, "bars_today": n,
+                "trigger_time": state.trigger_time.isoformat() if state.trigger_time else None,
+                "trigger_price": state.trigger_price,
+            }, ensure_ascii=False) + "\n")
 
     def flush_due_bars(self, now: datetime, force: bool = False) -> None:
         """分鐘結束（加寬限秒數）後結算 K 棒；force=True 時全部結算。"""
@@ -460,7 +596,8 @@ class VolumeMonitor:
                     "event": "subscribe",
                     "data": {"channel": "trades", "symbol": symbol},
                 }))
-            self.bootstrap_day_high()
+            self.connected_minute = taipei_now().replace(second=0, microsecond=0)
+            self.backfill_today()
             return
         if event == "subscribed":
             logger.info("訂閱成功")
