@@ -1,0 +1,9 @@
+# 金鑰與設定
+.env
+
+# 行情資料與紀錄（交易資訊，請勿公開）
+data/
+logs/
+reports/
+__pycache__/
+*.pyc
